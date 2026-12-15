@@ -1,0 +1,8 @@
+{
+  "services/nut_manager": {
+    "title": "NUT Manager",
+    "index": 500,
+    "view": "services/NutManager_9bc452",
+    "acls": ["services/nut_manager"]
+  }
+}

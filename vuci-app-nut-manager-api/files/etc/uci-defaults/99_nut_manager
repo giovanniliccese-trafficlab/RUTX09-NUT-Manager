@@ -1,0 +1,33 @@
+#!/bin/sh
+log() { logger -t nut-manager-uci-defaults "$1"; }
+
+# 1. ACL bridge
+ACL_BRIDGE_INIT=""
+for base in "" "/usr/local"; do
+	[ -x "${base}/etc/init.d/nut-manager-acl-bridge" ] && ACL_BRIDGE_INIT="${base}/etc/init.d/nut-manager-acl-bridge" && break
+done
+if [ -n "$ACL_BRIDGE_INIT" ]; then
+	"$ACL_BRIDGE_INIT" enable; "$ACL_BRIDGE_INIT" start
+	log "acl-bridge abilitato ($ACL_BRIDGE_INIT)"
+else
+	log "WARN: nut-manager-acl-bridge non trovato"
+fi
+
+# 2. Migrazione UCI - aggiunge opzioni mancanti, corregge valori legacy
+# NB: "driver" non puo' restare '' - su questo firmware UCI scarta silenziosamente le
+# opzioni con valore stringa vuota (sparisce sia da "uci show" sia dalla risposta GET
+# usata dal form Vue), il che rompe il binding del <select> e il Save & Apply senza
+# nessun errore visibile. Qui sotto sia l'aggiunta dell'opzione mancante sia il recupero
+# di installazioni gia' rotte (dove la migrazione precedente l'aveva impostata a '')
+# usano un default non vuoto.
+CURRENT_DRIVER=$(uci -q get nut_manager.driver.driver)
+if [ -z "$CURRENT_DRIVER" ]; then
+	uci set nut_manager.driver.driver='usbhid-ups'
+	log "driver mancante o vuoto, impostato default usbhid-ups"
+fi
+uci -q get nut_manager.driver.name   >/dev/null 2>&1 || { uci set nut_manager.driver.name='ups'; log "aggiunta opzione name"; }
+DESC=$(uci -q get nut_manager.driver.desc)
+[ "$DESC" = "UPS Device" ] && uci set nut_manager.driver.desc='UPS_Device' && log "corretto desc legacy"
+uci commit nut_manager
+log "migrazione UCI completata"
+exit 0

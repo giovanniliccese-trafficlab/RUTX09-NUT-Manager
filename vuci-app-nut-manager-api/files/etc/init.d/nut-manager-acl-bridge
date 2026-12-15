@@ -1,0 +1,252 @@
+#!/bin/sh /etc/rc.common
+START=69
+STOP=95
+
+# BUG CRITICO rev.1.0.63 (confermato dall'utente: DUE riavvii fisici reali consecutivi hanno
+# lasciato il router completamente irraggiungibile in rete - "nessuna porta aperta" - risolti
+# solo con hard reset): START=05 faceva partire questo script PRIMA sia di "firewall"
+# (START=06) sia di "network" (START=07) stessi (confermato via SSH: "head -5
+# /etc/init.d/network" -> START=07, "head -5 /etc/init.d/firewall" -> START=06). Il nostro
+# bridge monta pero' un overlay anche su "/etc/hotplug.d" (vedi nut-manager-fix-acl.sh) - la
+# directory da cui passano TUTTI gli eventi hotplug del sistema, compresi quelli con cui la
+# rete stessa si configura all'avvio. Far avvenire quel remount PRIMA che "network" sia
+# nemmeno partito rischia di interferire con l'inizializzazione della rete stessa durante la
+# finestra critica del boot. Spostato a START=15 in rev.1.0.64 - NON ha risolto il blocco di
+# rete al riavvio fisico (confermato dall'utente: il blocco si e' ripresentato identico anche
+# con START=15, con rete comunque raggiungibile a livello di routing ma dropbear/uhttpd
+# irraggiungibili per diversi minuti, risolvibile solo con un reset di fabbrica completo - un
+# semplice power-cycle non basta, il che esclude una semplice race e suggerisce invece una
+# corruzione che persiste sulla partizione di overlay).
+#
+# rev.1.0.65: spostato molto piu' avanti, START=69 (un solo gradino prima di "nut-server",
+# START=70 - non modifichiamo l'init script di nut-server stesso: e' un pacchetto a monte, non
+# nostro, e verrebbe sovrascritto/andrebbe in conflitto con opkg ad ogni suo aggiornamento).
+# NON ha risolto il blocco (confermato dall'utente: identico anche con START=69) - l'ordine di
+# avvio NON era la causa reale, vedi RISOLTO rev.1.0.66 sotto.
+#
+# RISOLTO rev.1.0.66 (causa reale trovata via bisezione sistematica con 6 build diagnostiche
+# successive - DIAGNOSTICA1..6 - che isolavano un overlay mount alla volta: nessuna azione
+# sicura; tutti i 4 overlay insieme, o con pause forzate, bloccavano sempre; UN SOLO overlay
+# alla volta su /lib o su /usr/sbin restava sempre sicuro; UN SOLO overlay su /etc/hotplug.d
+# bloccava GIA' DA SOLO - confermato dall'utente). Causa reale (confermata via SSH subito dopo
+# un reset di fabbrica, SENZA alcun pacchetto nostro installato: "touch
+# /etc/hotplug.d/.nut-manager-test" -> successo, "SCRIVIBILE"): a differenza di /usr/sbin,
+# /usr/lib e /lib (vera squashfs read-only), "/etc" su questa firmware e' GIA' parte del
+# root-overlay di sistema (schema OpenWrt classico: "/" e' un overlay unico), quindi
+# "/etc/hotplug.d" era GIA' scrivibile da solo - il vecchio bridge ci montava comunque sopra un
+# secondo overlay indipendente per analogia (sbagliata) con /usr/sbin, con una collisione
+# simile a quella gia' nota per /usr/lib (vedi punto 3bis in nut-manager-fix-acl.sh) ma molto
+# piu' distruttiva: "/etc/hotplug.d" e' la directory che procd/hotplug2 usano ATTIVAMENTE
+# durante il boot stesso, quindi la corruzione colpiva la VERA partizione overlay di sistema
+# (da cui il bisogno di un reset di fabbrica completo - un power-cycle non bastava mai). FIX:
+# nut-manager-fix-acl.sh non monta piu' alcun overlay su /etc/hotplug.d, solo simlink diretti
+# (gia' scrivibile). START resta comunque a 69 (nessun motivo per tornare indietro, e protegge
+# comunque gli altri 3 overlay rimanenti da qualunque residua interazione con l'avvio dei
+# servizi di sistema).
+#
+# BUG STORICO 1 (rev.1.0.57): il vecchio calcolo "BASE_DIR" basato su dirname/cd di "$0"
+# presumeva che anche "/etc" fosse soggetto al dest-root di opkg (come /usr/lib, /usr/sbin,
+# /usr/libexec), ma non lo e' - "/etc/init.d/..." e "/etc/rc.d/..." restano ai percorsi reali,
+# quindi risolveva sempre al percorso NUDO di nut-manager-fix-acl.sh, che non esiste mai (sta
+# solo sotto dest-root). Fix: doppio candidato, stesso pattern gia' usato in
+# /etc/uci-defaults/99_nut_manager.
+#
+# BUG STORICO 2 (rev.1.0.58, scoperto con un riavvio fisico completo reale): anche con il
+# percorso giusto, lo script non partiva MAI da solo al boot (nessuna traccia nemmeno su
+# /tmp, scritta incondizionatamente prima di qualunque altra logica - quindi start() non
+# veniva proprio chiamata, non era un problema interno allo script). Confrontando con
+# /etc/rc.common e con /etc/init.d/nut-server (che parte regolarmente al boot): rc.common
+# definisce sempre "boot() { start \"$@\"; }", MA se lo script imposta USE_PROCD=1 (come fa
+# nut-server), rc.common risourcia lo script, poi SOVRASCRIVE start/stop con un wrapper che
+# chiama start_service/stop_service via procd. Su questa firmware l'orchestrazione reale del
+# boot sembra passare SOLO per i servizi registrati in procd (USE_PROCD=1) - "enable" crea
+# comunque il symlink in /etc/rc.d/ per compatibilita' CLI (opzioni start/stop/enable/disable
+# restano utilizzabili a mano), ma senza USE_PROCD lo script non viene mai effettivamente
+# eseguito al boot reale. Fix: stesso pattern di nut-server (USE_PROCD=1 + start_service/
+# stop_service). Non serve procd_open_instance: e' uno script "one-shot" (fa il suo lavoro e
+# ritorna), non un demone residente - pattern comune per script di setup/migrazione al boot.
+USE_PROCD=1
+
+start_service() {
+	# === rev.1.0.69 - prima vera release dopo la chiusura dell'indagine da un mese sul blocco
+	# di rete al riavvio fisico (DIAGNOSTICA1..20). Causa reale, confermata in isolamento puro
+	# da DIAGNOSTICA19/20: qualunque simlink nostro dentro /etc/hotplug.d, se presente durante
+	# la finestra attiva di boot (0-80s circa) in cui hotplug2/procd la usa, blocca la rete in
+	# modo persistente (reset di fabbrica necessario). Peggio: essendo /etc persistente, un
+	# ritardo (DIAGNOSTICA20, +120s) protegge solo il PRIMO boot dopo la creazione del simlink -
+	# da quel momento resta scritto su disco e ricompare gia' presente fin dall'inizio di ogni
+	# riavvio successivo. FIX DEFINITIVO: non tocchiamo piu' /etc/hotplug.d, in nessun modo (vedi
+	# nut-manager-fix-acl.sh per il dettaglio completo e perche' non serve piu' - il fix permessi
+	# USB che offriva e' gia' coperto da add_to_group() in nut-manager-apply.sh).
+	#
+	# Le altre 3 directory (/usr/sbin, /usr/lib/lua/api/services, /lib) restano invece necessarie
+	# e sono state confermate sicure indipendentemente da /etc/hotplug.d: /usr/sbin+/lib insieme
+	# sono sicuri anche immediati (DIAGNOSTICA10); /usr/lib/lua/api/services da solo e' sicuro se
+	# ritardato di 60s (DIAGNOSTICA9), e tutti e 3 insieme sono stati confermati sicuri dal vivo
+	# via SSH a sistema assestato. Per margine di sicurezza (la combinazione COMPLETA dei 3, su
+	# un boot realmente ritardato e senza alcuna contaminazione da /etc/hotplug.d, non e' ancora
+	# stata ri-validata da zero con un riavvio fisico pulito), il bridge completo viene comunque
+	# ritardato di 90 secondi in un subshell in background, cosi' da restare ben oltre la
+	# finestra critica di boot anche con un margine extra.
+	TIMELINE="/etc/.nut-manager-boot-timeline.log"
+	rm -f "$TIMELINE"
+
+	tick() {
+		{
+			echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - $1"
+			if [ $# -gt 1 ]; then
+				shift
+				"$@" 2>&1
+			fi
+		} >> "$TIMELINE"
+	}
+
+	tick "AVVIO start_service() rev.1.0.69"
+
+	FIX_SCRIPT=""
+	i=0
+	while [ $i -lt 15 ]; do
+		for candidate in "/usr/local/usr/libexec/nut-manager-fix-acl.sh" "/usr/libexec/nut-manager-fix-acl.sh"; do
+			[ -x "$candidate" ] && FIX_SCRIPT="$candidate" && break 2
+		done
+		i=$((i + 1))
+		sleep 1
+	done
+	tick "FIX_SCRIPT='$FIX_SCRIPT' (dopo $i tentativi)"
+	if [ -n "$FIX_SCRIPT" ]; then
+		# Parte immediata: ld-musl path + acl.d symlink + reload_acls. Nessuna di queste azioni
+		# tocca una directory attivamente scansionata da un demone di sistema durante il boot
+		# (ld-musl path e' un semplice append a un file di testo; acl.d e' sotto dest-root, mai
+		# scansionata automaticamente da rpcd - richiede reload_acls esplicito, gia' incluso qui).
+		"$FIX_SCRIPT" >> "$TIMELINE" 2>&1
+		RC=$?
+		tick "parte immediata (ld-musl+acl.d+reload_acls) completata, exit=$RC"
+
+		(
+			sleep 90
+			{
+				echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - bridge ritardato (sbin+lua/services+lib+driver) in corso"
+			} >> "$TIMELINE"
+			"$FIX_SCRIPT" --delayed-bridge >> "$TIMELINE" 2>&1
+			RC2=$?
+			{
+				echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - bridge ritardato terminato, exit=$RC2"
+				mount
+			} >> "$TIMELINE"
+			logger -t nut-manager-acl-bridge "bridge ritardato (90s) completato, exit=$RC2"
+
+			# rev.1.0.70 - auto-provisioning/auto-riavvio (richiesta esplicita dell'utente: "in
+			# linea generale sempre la prima cosa che dovrebbe fare e' controllare la presenza
+			# del server nut e delle sue parti correlate"). Due fasi distinte:
+			#
+			# FASE 1 (SEMPRE, indipendentemente da un driver scelto o no): garantisce i pacchetti
+			# di BASE (nut-server, nut-upsmon, nut-upsc, nut-upscmd, libusb-compat4, nut-common -
+			# vedi nut-manager-install.sh). Chiamato senza argomento, non tocca ne' installa
+			# alcun pacchetto driver specifico.
+			#
+			# FASE 2 (solo se un driver e' GIA' stato salvato in UCI - setup gia' completato in
+			# precedenza, caso tipico: router che si riavvia da solo dopo un blackout, non
+			# raggiungibile fisicamente per ricliccare "Apply & Restart" dalla WebUI): installa
+			# anche il pacchetto driver specifico mancante, poi rigenera/riavvia i servizi NUT.
+			# Se nessun driver e' mai stato scelto (router davvero vergine/appena flashato), la
+			# FASE 2 non fa nulla: la scelta del driver resta un passo manuale della WebUI (che
+			# ora pero' installa da sola il relativo pacchetto subito dopo il Save & Apply, vedi
+			# NutManager.vue - non serve piu' cliccare "Install" separatamente nemmeno li').
+			# Nessuna disinstallazione di un eventuale pacchetto driver scelto in precedenza, in
+			# nessuna delle due fasi - richiesta esplicita dell'utente.
+			INSTALL_SCRIPT=""
+			for candidate in "/usr/local/usr/libexec/nut-manager-install.sh" "/usr/libexec/nut-manager-install.sh"; do
+				[ -x "$candidate" ] && INSTALL_SCRIPT="$candidate" && break
+			done
+			APPLY_SCRIPT=""
+			for candidate in "/usr/local/usr/libexec/nut-manager-apply.sh" "/usr/libexec/nut-manager-apply.sh"; do
+				[ -x "$candidate" ] && APPLY_SCRIPT="$candidate" && break
+			done
+
+			if [ -n "$INSTALL_SCRIPT" ]; then
+				{
+					echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - FASE 1: verifica pacchetti di base NUT"
+				} >> "$TIMELINE"
+				k=0
+				while [ $k -lt 10 ]; do
+					if opkg list-installed 2>/dev/null | grep -q "^nut-server " && \
+					   opkg list-installed 2>/dev/null | grep -q "^nut-upsmon "; then
+						break
+					fi
+					{
+						echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - FASE 1: tentativo installazione pacchetti di base #$((k + 1))"
+					} >> "$TIMELINE"
+					"$INSTALL_SCRIPT" >> "$TIMELINE" 2>&1
+					k=$((k + 1))
+					sleep 15
+				done
+				logger -t nut-manager-acl-bridge "FASE 1 (pacchetti di base) completata dopo $k tentativi"
+			else
+				{
+					echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - ERRORE: nut-manager-install.sh non trovato, FASE 1 saltata"
+				} >> "$TIMELINE"
+				logger -t nut-manager-acl-bridge "ERRORE: FASE 1 saltata, nut-manager-install.sh non trovato"
+			fi
+
+			DRIVER_SAVED=$(uci -q get nut_manager.driver.driver)
+			if [ -n "$DRIVER_SAVED" ]; then
+				{
+					echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - FASE 2: driver gia' salvato in UCI ($DRIVER_SAVED)"
+				} >> "$TIMELINE"
+				if [ -n "$INSTALL_SCRIPT" ] && [ -n "$APPLY_SCRIPT" ]; then
+					j=0
+					while [ $j -lt 10 ]; do
+						if opkg list-installed 2>/dev/null | grep -q "^nut-driver-${DRIVER_SAVED} "; then
+							break
+						fi
+						{
+							echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - FASE 2: tentativo installazione driver #$((j + 1))"
+						} >> "$TIMELINE"
+						"$INSTALL_SCRIPT" "$DRIVER_SAVED" >> "$TIMELINE" 2>&1
+						j=$((j + 1))
+						sleep 15
+					done
+					"$APPLY_SCRIPT" >> "$TIMELINE" 2>&1
+					RC3=$?
+					{
+						echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - FASE 2 completata (apply exit=$RC3, dopo $j tentativi di installazione driver)"
+					} >> "$TIMELINE"
+					logger -t nut-manager-acl-bridge "FASE 2 (driver=$DRIVER_SAVED) completata, apply exit=$RC3"
+				else
+					{
+						echo "$(date '+%Y-%m-%d %H:%M:%S') uptime=$(cat /proc/uptime 2>/dev/null) - ERRORE: nut-manager-apply.sh non trovato, FASE 2 saltata"
+					} >> "$TIMELINE"
+					logger -t nut-manager-acl-bridge "ERRORE: FASE 2 saltata, script non trovati"
+				fi
+			fi
+		) &
+	else
+		tick "ERRORE: fix-acl non trovato dopo $i tentativi"
+		logger -t nut-manager-acl-bridge "ERRORE, fix-acl non trovato"
+	fi
+}
+
+stop_service() {
+	# rev.1.0.69: rimossa ogni pulizia su /etc/hotplug.d - non viene piu' toccata ne' qui ne' in
+	# start_service(), quindi non c'e' piu' nulla da smontare/rimuovere li' (vedi
+	# nut-manager-fix-acl.sh per il perche'). Rimosso anche il vecchio file di log "modalita
+	# sicura" delle build diagnostiche (/etc/.nut-manager-boot-snapshot.log), non piu' usato.
+	rm -f /etc/.nut-manager-boot-snapshot.log
+	# acl.d: symlink in /usr/local/share/rpcd/acl.d/ - lo rimuoviamo solo se punta davvero al
+	# nostro file, per non toccare symlink di altri pacchetti. path.d non viene bridgeato
+	# (vedi nut-manager-fix-acl.sh), quindi qui non c'e' nulla da rimuovere per quello.
+	f="/usr/local/share/rpcd/acl.d/nut_manager.json"
+	[ -L "$f" ] && case "$(readlink "$f")" in /usr/local/usr/*) rm -f "$f" ;; esac
+	# /usr/lib/lua/api/services, /usr/sbin e /lib: mount overlay, vanno smontati. Un eventuale
+	# overlay residuo impilato (vedi BUG STORICO in nut-manager-fix-acl.sh, rev.1.0.61) viene
+	# smontato ripetutamente finche' non ne resta nessuno.
+	for d in /usr/lib/lua/api/services /usr/sbin /lib; do
+		while mount | grep -qE "on ${d} type overlay"; do
+			umount "$d" 2>/dev/null || umount -l "$d" 2>/dev/null || break
+		done
+	done
+	# rev.1.0.61: rimuove lo storage isolato del bridge (vedi nut-manager-fix-acl.sh), cosi' una
+	# disinstallazione pulita non lascia residui in /overlay.
+	rm -rf /overlay/nut-manager-bridge 2>/dev/null
+	ubus call session reload_acls '{}' >/dev/null 2>&1
+}

@@ -1,0 +1,6 @@
+[
+    { "/nut_manager_f/{service_group}/{?sid}": "services/function_nut_manager" },
+    { "/nut_manager_driver_c/{service_group}/{?sid}": "services/config_nut_driver" },
+    { "/nut_manager_server_c/{service_group}/{?sid}": "services/config_nut_server" },
+    { "/nut_manager_monitor_c/{service_group}/{?sid}": "services/config_nut_monitor" }
+]

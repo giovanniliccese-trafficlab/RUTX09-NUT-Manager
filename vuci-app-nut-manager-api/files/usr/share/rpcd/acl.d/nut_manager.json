@@ -1,0 +1,7 @@
+{
+  "services/nut_manager": {
+    "description": "NUT Manager App permissions",
+    "read": { "api": ["/nut_manager_f/*","/nut_manager_driver_c/*","/nut_manager_server_c/*","/nut_manager_monitor_c/*"] },
+    "write": { "api": ["/nut_manager_f/*","/nut_manager_driver_c/*","/nut_manager_server_c/*","/nut_manager_monitor_c/*"] }
+  }
+}
